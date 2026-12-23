@@ -1,0 +1,14 @@
+name: Test
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    steps:
+      - run: |
+          cp -r $DEVKITPRO/examples/3ds/graphics/gpu/simple_tri test
+          make -C test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dreieck
+          path: test/*.3dsx
