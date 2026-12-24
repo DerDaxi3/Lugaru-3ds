@@ -31,7 +31,7 @@ jobs:
             else
               NAME="Lugaru New 3DS"; ID=0xF1A91; EXT=124MB; CPU=804MHz; L2=true
             fi
-            make -C $D APP_TITLE="$NAME" APP_DESCRIPTION="Menue" APP_AUTHOR="DerDaxi3"
+            make -C $D APP_TITLE="$NAME" APP_DESCRIPTION="Menue" APP_AUTHOR="DerDaxi3" > log.txt 2>&1 || { grep -i error log.txt | cut -c1-200 | tail -25; exit 1; }
             bannertool makebanner -i banner.png -a banner.wav -o banner.bnr
             makerom -f cia -o out/Lugaru-$v-${{ github.run_number }}.cia -target t -exefslogo -rsf app.rsf \
               -elf $D/*.elf -icon $D/*.smdh -banner banner.bnr \
