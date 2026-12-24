@@ -1,0 +1,18 @@
+name: Quellen
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/quellen.yml]
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          git clone --depth 1 https://gitlab.com/osslugaru/lugaru.git l
+          cd l
+          find Data -type f > dateiliste.txt
+          zip -qr ../quellen.zip dateiliste.txt Source Data/Skeleton Data/Models Data/Animations Data/Maps
+      - uses: actions/upload-artifact@v7
+        with:
+          name: quellen
+          path: quellen.zip
