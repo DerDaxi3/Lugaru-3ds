@@ -35,5 +35,5 @@ jobs:
           done
       - uses: actions/upload-artifact@v7
         with:
-          name: lugaru-cia
+          name: lugaru-cia-${{ github.run_number }}
           path: out/*.cia
