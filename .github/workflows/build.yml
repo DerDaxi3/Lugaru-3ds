@@ -6,7 +6,11 @@ jobs:
     container: devkitpro/devkitarm
     steps:
       - uses: actions/checkout@v4
-      - run: |
+      - name: Version pruefen
+        run: |
+          grep -q HAUPTMENUE main.c || { echo "FALSCHE main.c"; exit 1; }
+      - name: Bauen
+        run: |
           apt-get update
           apt-get install -y git curl unzip python3 python3-pil
           curl -fL -o m.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip
@@ -27,9 +31,9 @@ jobs:
             else
               NAME="Lugaru New 3DS"; ID=0xF1A91; EXT=124MB; CPU=804MHz; L2=true
             fi
-            make -C $D APP_TITLE="$NAME" APP_DESCRIPTION="Gelaende-Test" APP_AUTHOR="DerDaxi3"
+            make -C $D APP_TITLE="$NAME" APP_DESCRIPTION="Menue" APP_AUTHOR="DerDaxi3"
             bannertool makebanner -i banner.png -a banner.wav -o banner.bnr
-            out/Lugaru-$v-${{ github.run_number }}.cia
+            makerom -f cia -o out/Lugaru-$v-${{ github.run_number }}.cia -target t -exefslogo -rsf app.rsf \
               -elf $D/*.elf -icon $D/*.smdh -banner banner.bnr \
               -DTITLE="$NAME" -DUID=$ID -DSYSEXT=$EXT -DCPU=$CPU -DL2=$L2
           done
