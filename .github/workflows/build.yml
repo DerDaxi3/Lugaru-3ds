@@ -29,7 +29,7 @@ jobs:
             fi
             make -C $D APP_TITLE="$NAME" APP_DESCRIPTION="Gelaende-Test" APP_AUTHOR="DerDaxi3"
             bannertool makebanner -i banner.png -a banner.wav -o banner.bnr
-            makerom -f cia -o out/Lugaru-$v.cia -target t -exefslogo -rsf app.rsf \
+            out/Lugaru-$v-${{ github.run_number }}.cia
               -elf $D/*.elf -icon $D/*.smdh -banner banner.bnr \
               -DTITLE="$NAME" -DUID=$ID -DSYSEXT=$EXT -DCPU=$CPU -DL2=$L2
           done
