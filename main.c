@@ -1,0 +1,710 @@
+// Lugaru 3DS - Etappe 1: Gelaende aus der Original-Hoehenkarte (GPLv2+)
+#include <3ds.h>
+#include <citro3d.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include "vshader_shbin.h"
+#include "map.h"
+static const Level* L = &levels[0];
+#define SIZE (L->size)
+#define ACTORS (L->players)
+
+#define TRANSFER_FLAGS (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | \
+	GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | \
+	GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+typedef struct { float x, y, z, r, g, b, u, v; } Vertex;
+
+#define DIR_ "sdmc:/3ds/lugaru3ds3"
+#define LOGO_MAX 2600
+#define MAP 26
+enum { MAIN, SLOTS, SETTINGS, GAME, PAUSE };
+typedef struct { float x, z, yaw, pitch, above; } Save;
+static struct { int speed, invert, map; } cfg = { 2, 0, 1 };
+static int screen = MAIN, sel = 0, slot = 0, dirty = 1;
+static const char* message = "Story";
+
+static void slotPath(char* p, int i) { sprintf(p, DIR_ "/slot%d.sav", i + 1); }
+static int slotUsed(int i)
+{
+	char p[64]; slotPath(p, i);
+	FILE* f = fopen(p, "rb");
+	if (!f) return 0;
+	fclose(f);
+	return 1;
+}
+static int fileIO(const char* p, void* data, size_t size, int write)
+{
+	FILE* f = fopen(p, write ? "wb" : "rb");
+	if (!f) return 0;
+	int ok = (write ? fwrite(data, size, 1, f) : fread(data, size, 1, f)) == 1;
+	if (fclose(f) != 0) ok = 0;
+	return ok;
+}
+static void go(int s) { screen = s; sel = 0; dirty = 1; message = ""; }
+static int items(void) { return screen == MAIN || screen == PAUSE ? 3 : 4; }
+
+static void label(int i, char* out)
+{
+	static const char* speeds[] = { "", "langsam", "mittel", "schnell" };
+	if (screen == MAIN) strcpy(out, i == 0 ? "Spielen" : i == 1 ? "Einstellungen" : "Beenden");
+	else if (screen == PAUSE) strcpy(out, i == 0 ? "Weiter" : i == 1 ? "Speichern" : "Hauptmenue");
+	else if (i == 3) strcpy(out, "Zurueck");
+	else if (screen == SLOTS) sprintf(out, "Spielstand %d: %s", i + 1, slotUsed(i) ? "laden" : "neu");
+	else if (i == 0) sprintf(out, "Drehtempo: %s", speeds[cfg.speed]);
+	else if (i == 1) sprintf(out, "Blick umkehren: %s", cfg.invert ? "ja" : "nein");
+	else sprintf(out, "Karte: %s", cfg.map ? "an" : "aus");
+}
+
+// --- Unterer Bildschirm: selbst gezeichnet ---
+#define RGB(r,g,b) ((u16)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3)))
+#define BG RGB(34,24,18)
+#define PANEL RGB(70,48,30)
+#define GOLD RGB(222,178,80)
+#define CREAM RGB(245,232,200)
+static u16 back[320 * 240];
+static const u8* font;
+static int fontFirst;
+
+static void box(int x, int y, int w, int h, u16 c)
+{
+	for (int j = y; j < y + h; j++)
+		for (int i = x; i < x + w; i++)
+			if (i >= 0 && i < 320 && j >= 0 && j < 240) back[i * 240 + 239 - j] = c;
+}
+static void frameBox(int x, int y, int w, int h, u16 fill)
+{
+	box(x, y, w, h, GOLD);
+	box(x + 2, y + 2, w - 4, h - 4, BG);
+	box(x + 3, y + 3, w - 6, h - 6, fill);
+}
+static void glyph(int x, int y, char ch, u16 c)
+{
+	const u8* g = font + ((u8)ch - fontFirst) * 8;
+	for (int j = 0; j < 8; j++)
+		for (int i = 0; i < 8; i++)
+			if (g[j] & (0x80 >> i)) box(x + i, y + j, 1, 1, c);
+}
+// Text mit Schatten und Wortumbruch nach 'cols' Zeichen
+static int text(int x, int y, int cols, u16 c, const char* t)
+{
+	int col = 0;
+	while (*t) {
+		int len = 0;
+		while (t[len] && t[len] != ' ' && t[len] != '\n') len++;
+		if (col && col + len > cols) { col = 0; y += 12; }
+		for (int i = 0; i < len; i++) {
+			if (col >= cols) { col = 0; y += 12; }
+			glyph(x + col * 8 + 1, y + 1, t[i], 0);
+			glyph(x + col * 8, y, t[i], c);
+			col++;
+		}
+		t += len;
+		if (*t == ' ') col++;
+		if (*t == '\n') { col = 0; y += 12; }
+		if (*t) t++;
+	}
+	return y + 12;
+}
+static void clearScreen(void)
+{
+	box(0, 0, 320, 240, BG);
+	box(3, 3, 314, 1, GOLD); box(3, 236, 314, 1, GOLD);
+	box(3, 3, 1, 234, GOLD); box(316, 3, 1, 234, GOLD);
+}
+static void present(void)
+{
+	memcpy(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL), back, sizeof(back));
+	GSPGPU_FlushDataCache(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL), sizeof(back));
+}
+
+static void drawMenu(void)
+{
+	char t[40];
+	const char* head = screen == PAUSE ? "~ PAUSE ~" : screen == SLOTS ? "~ SPIELSTAND ~" : screen == SETTINGS ? "~ EINSTELLUNGEN ~" : "~ HAUPTMENUE ~";
+	clearScreen();
+	text(160 - strlen(head) * 4, 16, 38, GOLD, head);
+	for (int i = 0; i < items(); i++) {
+		int y = (5 + i * 5) * 8;
+		label(i, t);
+		frameBox(40, y - 2, 240, 28, i == sel ? RGB(150,90,30) : PANEL);
+		text(160 - strlen(t) * 4, y + 8, 30, CREAM, t);
+		if (i == sel) { text(48, y + 8, 2, GOLD, ">"); text(264, y + 8, 2, GOLD, "<"); }
+	}
+	if (screen == SLOTS) text(70, 222, 30, GOLD, "X: Spielstand loeschen");
+	else text(24, 222, 34, CREAM, message);
+	present();
+}
+
+static int addLogo(Vertex* v)
+{
+	static const unsigned char font[6][7] = {
+		{16,16,16,16,16,16,31}, {17,17,17,17,17,17,14}, {14,17,16,23,17,17,14},
+		{14,17,17,31,17,17,17}, {30,17,17,30,20,18,17}, {17,17,17,17,17,17,14} };
+	int n = 0;
+	for (int pass = 0; pass < 2; pass++)
+		for (int l = 0; l < 6; l++)
+			for (int y = 0; y < 7; y++)
+				for (int x = 0; x < 5; x++) {
+					if (!(font[l][y] & (16 >> x))) continue;
+					float o = pass ? 0 : 4, px = 25 + l * 60 + x * 10 + o, py = 70 + y * 10 + o;
+					float r = pass ? 1.0f : 0.1f, g = pass ? 0.85f - y * 0.08f : 0.05f, b = pass ? 0.3f : 0.05f;
+					float cx[6] = {0,0,10,10,0,10}, cy[6] = {0,10,0,0,10,10};
+					for (int k = 0; k < 6; k++) {
+						Vertex q = { px + cx[k], py + cy[k], 0.5f, r, g, b, 0, 0 };
+						v[n++] = q;
+					}
+				}
+	return n;
+}
+
+static void textured(int on)
+{
+	C3D_TexEnv* env = C3D_GetTexEnv(0);
+	C3D_TexEnvInit(env);
+	C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, on ? GPU_TEXTURE0 : GPU_PRIMARY_COLOR, 0);
+	C3D_TexEnvFunc(env, C3D_Both, on ? GPU_MODULATE : GPU_REPLACE);
+}
+
+static short* clip[3];
+static const int clipLen[3] = { sndJump_LEN, sndKick_LEN, sndHurt_LEN };
+static int audio = 0;
+
+static void play(int i)
+{
+	if (!audio || !clip[i] || !clipLen[i]) return;
+	csndPlaySound(8 + i, SOUND_ONE_SHOT | SOUND_FORMAT_16BIT, 22050, 1.0f, 0.0f, clip[i], clip[i], clipLen[i] * 2);
+	csndExecCmds(true);
+}
+
+
+typedef struct { float x, z, y, vy, dir, t; int anim, hp, cool; } Actor;
+enum { IDLE, RUN, JUMP, KICK, DEAD, FIGHT };
+#define CVERTS (NT * 3)
+
+static float heightAt(float x, float z)
+{
+	float u = x / SIZE * N, w = z / SIZE * N;
+	if (u < 0) u = 0;
+	if (w < 0) w = 0;
+	if (u > N - 0.001f) u = N - 0.001f;
+	if (w > N - 0.001f) w = N - 0.001f;
+	int i = (int)u, k = (int)w;
+	float a = u - i, b = w - k;
+	const float* h = L->hmap + k * (N + 1) + i;
+	return (h[0] * (1 - a) + h[1] * a) * (1 - b) + (h[N + 1] * (1 - a) + h[N + 2] * a) * b;
+}
+
+// Boden inklusive Felsen: hoechster Punkt unter (x, z)
+static float floorAt(float x, float z)
+{
+	float best = heightAt(x, z);
+	for (int i = 0; i < L->rocktris; i++) {
+		const float* t = L->rock + i * 9;
+		float ax = t[3] - t[0], az = t[5] - t[2], bx = t[6] - t[0], bz = t[8] - t[2];
+		float px = x - t[0], pz = z - t[2], d = ax * bz - bx * az;
+		if (fabsf(d) < 0.0001f) continue;
+		float u = (px * bz - bx * pz) / d, v = (ax * pz - px * az) / d;
+		if (u < 0 || v < 0 || u + v > 1) continue;
+		float y = t[1] + u * (t[4] - t[1]) + v * (t[7] - t[1]);
+		if (y > best) best = y;
+	}
+	return best;
+}
+
+// Steile Felswaende und Baumstaemme halten auf
+static void collide(Actor* a, float oldX, float oldZ)
+{
+	if (floorAt(a->x, a->z) > a->y + 0.8f) { a->x = oldX; a->z = oldZ; }
+	for (int i = 0; i < L->ntrunks; i++) {
+		const float* t = L->trunks + i * 3;
+		float dx = a->x - t[0], dz = a->z - t[1], d = sqrtf(dx * dx + dz * dz), r = t[2] + 0.4f;
+		if (d < r && d > 0.001f) { a->x = t[0] + dx * r / d; a->z = t[1] + dz * r / d; }
+	}
+}
+
+static void buildTerrain(Vertex* vbo);
+
+static Vertex ground(int x, int z)
+{
+	float px = x * SIZE / N, pz = z * SIZE / N, h = heightAt(px, pz);
+	float c = 0.85f + (heightAt(px - 3, pz) - heightAt(px + 3, pz)) * 0.06f;
+	if (c < 0.45f) c = 0.45f;
+	if (c > 1.0f) c = 1.0f;
+	Vertex v = { px, h, pz, c, c, c, px / 12.0f, pz / 12.0f };
+	return v;
+}
+
+static void setAnim(Actor* a, int anim)
+{
+	if (a->anim != anim) { a->anim = anim; a->t = 0; }
+}
+
+// Frames der Originalanimation ueberblenden
+static void animate(Actor* a, Vertex* out)
+{
+	int len = animLen[a->anim], start = animStart[a->anim];
+	int once = a->anim == JUMP || a->anim == KICK || a->anim == DEAD;
+	int f = (int)a->t;
+	a->t += frameSpeed[start + f % len] * 2.0f / 60.0f;
+	if (once && a->t > len - 1) a->t = len - 1;
+	if (!once && a->t >= len) a->t -= len;
+	f = (int)a->t;
+	float m = a->t - f;
+	const short* p = framePos + (start + f) * NV * 3;
+	const short* q = framePos + (start + (f + 1 < len ? f + 1 : once ? f : 0)) * NV * 3;
+	for (int i = 0; i < CVERTS; i++) {
+		int k = bodyIdx[i] * 3;
+		out[i].x = (p[k] + (q[k] - p[k]) * m) * 0.001f;
+		out[i].y = (p[k + 1] + (q[k + 1] - p[k + 1]) * m) * 0.001f;
+		out[i].z = (p[k + 2] + (q[k + 2] - p[k + 2]) * m) * 0.001f;
+		out[i].r = out[i].g = out[i].b = 1.0f;
+		out[i].u = bodyUV[i * 2];
+		out[i].v = bodyUV[i * 2 + 1];
+	}
+}
+
+static void resetLevel(Actor* a)
+{
+	for (int i = 0; i < ACTORS; i++) {
+		Actor n0 = { L->start[i * 4], L->start[i * 4 + 2], 0, 0, L->start[i * 4 + 3] * 0.0174533f, 0, IDLE, i ? 3 : 8, 0 };
+		n0.y = floorAt(n0.x, n0.z);
+		a[i] = n0;
+	}
+}
+
+static void buildTerrain(Vertex* vbo)
+{
+	int n = 0;
+	for (int z = 0; z < N; z++)
+		for (int x = 0; x < N; x++) {
+			vbo[n++] = ground(x, z); vbo[n++] = ground(x, z + 1); vbo[n++] = ground(x + 1, z);
+			vbo[n++] = ground(x + 1, z); vbo[n++] = ground(x, z + 1); vbo[n++] = ground(x + 1, z + 1);
+		}
+	GSPGPU_FlushDataCache(vbo, n * sizeof(Vertex));
+}
+
+static int level = 0, talk = -1, line = 0, newTerrain = 0, finished = 0;
+static unsigned talked = 0;
+
+static void showLine(void);
+
+static void loadLevel(int n, Actor* a)
+{
+	level = n; L = &levels[n]; talk = -1; talked = 0; newTerrain = 1; finished = 0;
+	resetLevel(a);
+}
+
+
+static void clampArea(Actor* a)
+{
+	float dx = a->x - SIZE / 2, dz = a->z - SIZE / 2, d = sqrtf(dx * dx + dz * dz), r = SIZE / 2.7f - 1;
+	if (d > r) { a->x = SIZE / 2 + dx * r / d; a->z = SIZE / 2 + dz * r / d; }
+}
+
+static const char* speaker(int i)
+{
+	const Dlg* d = &L->dlg[i];
+	for (int k = d->first; k < d->first + d->count; k++)
+		if (strncmp(L->lines[k][0], "Turner", 6)) return L->lines[k][0];
+	return "deinem Begleiter";
+}
+
+static void dot(int x, int y, int rad, u16 c)
+{
+	for (int j = -rad; j <= rad; j++)
+		for (int i = -rad; i <= rad; i++)
+			if (i * i + j * j <= rad * rad + 1) box(x + i, y + j, 1, 1, c);
+}
+
+static void drawGame(const Actor* a, float yaw, unsigned done, int alive)
+{
+	char t[96];
+	int target = -1;
+	for (int i = 0; i < L->ndlg && target < 0; i++)
+		if (L->dlg[i].count && !((done >> i) & 1)) target = i;
+	clearScreen();
+	if (cfg.map) { // Karte dreht sich mit: oben = Blickrichtung
+		float fx = sinf(yaw), fz = -cosf(yaw), rx = cosf(yaw), rz = sinf(yaw);
+		const float k = 0.55f, limit = SIZE / 2.7f;
+		dot(86, 120, 80, GOLD);
+		for (int y = -76; y <= 76; y += 2)
+			for (int x = -76; x <= 76; x += 2) {
+				if (x * x + y * y > 76 * 76) continue;
+				float wx = a[0].x + (rx * x - fx * y) * k, wz = a[0].z + (rz * x - fz * y) * k;
+				float ex = wx - SIZE / 2, ez = wz - SIZE / 2;
+				u16 c = RGB(60,52,48);
+				if (ex * ex + ez * ez < limit * limit) {
+					int h = L->shade[(int)(wz / SIZE * N) * (N + 1) + (int)(wx / SIZE * N)];
+					c = L->envtex[0] == levels[0].envtex[0] ? RGB(70 + h / 4, 110 + h / 4, 55 + h / 6)
+						: RGB(150 + h / 3, 150 + h / 3, 150 + h / 3);
+				}
+				box(86 + x, 120 + y, 2, 2, c);
+			}
+		for (int i = 1; i < ACTORS; i++) {
+			if (a[i].hp <= 0) continue;
+			float px = a[i].x - a[0].x, pz = a[i].z - a[0].z;
+			float sx = (px * rx + pz * rz) / k, sy = -(px * fx + pz * fz) / k, d = sqrtf(sx * sx + sy * sy);
+			if (d > 70) { sx *= 70 / d; sy *= 70 / d; }
+			int isTarget = !L->hostile && target >= 0 && L->dlg[target].who == i;
+			if (isTarget) dot(86 + (int)sx, 120 + (int)sy, 7, GOLD);
+			dot(86 + (int)sx, 120 + (int)sy, 4, L->hostile ? RGB(220,40,40) : RGB(60,110,230));
+		}
+		// Pfeil: Turners Blickrichtung
+		float dx = sinf(a[0].dir), dz = cosf(a[0].dir);
+		float ux = dx * rx + dz * rz, uy = -(dx * fx + dz * fz);
+		for (int i = 0; i <= 16; i++) {
+			int w = (16 - i) / 2;
+			for (int j = -w; j <= w; j++)
+				box(86 + (int)(ux * (i - 6) - uy * j), 120 + (int)(uy * (i - 6) + ux * j), 2, 2, RGB(255,255,255));
+		}
+	}
+	sprintf(t, "Level %d", level + 1);
+	text(184, 14, 16, GOLD, t);
+	frameBox(174, 30, 140, 110, PANEL);
+	text(182, 38, 15, GOLD, "DEIN ZIEL");
+	if (a[0].hp <= 0) strcpy(t, "K.O.! Druecke A zum Neustart");
+	else if (L->hostile && alive) sprintf(t, "Besiege die Gegner (noch %d). Y: Tritt", alive);
+	else if (!L->hostile && target >= 0) sprintf(t, "%s %.40s", L->dlg[target].autostart ? "Gehe zu" : "Sprich (A) mit", speaker(target));
+	else strcpy(t, level + 1 == LEVELS ? "Geschafft! Ende dieser Version." : "Geschafft!");
+	text(182, 56, 15, CREAM, t);
+	text(182, 148, 15, CREAM, "Leben");
+	for (int i = 0; i < 8; i++) frameBox(182 + i * 16, 162, 15, 14, i < a[0].hp ? RGB(190,40,40) : BG);
+	frameBox(182, 200, 128, 30, RGB(150,90,30));
+	text(226, 211, 8, CREAM, "PAUSE");
+	present();
+}
+
+static void showLine(void)
+{
+	const Dlg* d = &L->dlg[talk];
+	clearScreen();
+	frameBox(14, 26, 160, 24, RGB(150,90,30));
+	text(22, 34, 18, CREAM, L->lines[d->first + line][0]);
+	frameBox(14, 54, 292, 150, PANEL);
+	text(26, 68, 33, CREAM, L->lines[d->first + line][1]);
+	text(200, 216, 14, GOLD, "A: weiter >>");
+	present();
+}
+
+int main(void)
+{
+	gfxInitDefault();
+	audio = R_SUCCEEDED(csndInit());
+	const short* src[3] = { sndJump, sndKick, sndHurt };
+	for (int i = 0; i < 3; i++) {
+		clip[i] = (short*)linearAlloc(clipLen[i] * 2 + 2);
+		if (clip[i]) {
+			memcpy(clip[i], src[i], clipLen[i] * 2);
+			GSPGPU_FlushDataCache(clip[i], clipLen[i] * 2 + 2);
+		}
+	}
+	irrstInit();
+	PrintConsole* con = consoleInit(GFX_BOTTOM, NULL);
+	font = (const u8*)con->font.gfx;
+	fontFirst = con->font.asciiOffset;
+	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 2);
+	C3D_RenderTarget* target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, TRANSFER_FLAGS);
+
+	DVLB_s* dvlb = DVLB_ParseFile((u32*)vshader_shbin, vshader_shbin_size);
+	shaderProgram_s program;
+	shaderProgramInit(&program);
+	shaderProgramSetVsh(&program, &dvlb->DVLE[0]);
+	C3D_BindProgram(&program);
+	int uProj = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
+	int uView = shaderInstanceGetUniformLocation(program.vertexShader, "modelView");
+	C3D_AttrInfo* attr = C3D_GetAttrInfo();
+	AttrInfo_Init(attr);
+	AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
+	AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 3);
+	AttrInfo_AddLoader(attr, 2, GPU_FLOAT, 2);
+
+	static C3D_Tex tex[TEXTURES];
+	for (int i = 0; i < TEXTURES; i++) {
+		C3D_TexInit(&tex[i], 128, 128, GPU_RGBA5551);
+		C3D_TexUpload(&tex[i], texData + i * 16384);
+		C3D_TexSetFilter(&tex[i], GPU_LINEAR, GPU_LINEAR);
+		C3D_TexSetWrap(&tex[i], GPU_REPEAT, GPU_REPEAT);
+	}
+
+	const int terrainCount = N * N * 6;
+	const int logoAt = terrainCount, objAt = logoAt + LOGO_MAX, charAt = objAt + OBJ_VERTS;
+	const int total = charAt + MAXACTORS * CVERTS;
+	Vertex* vbo = (Vertex*)linearAlloc(total * sizeof(Vertex));
+	if (!vbo) {
+		printf("Zu wenig Speicher.\nSTART: Beenden\n");
+		while (aptMainLoop()) { hidScanInput(); if (hidKeysDown() & KEY_START) break; gspWaitForVBlank(); }
+		C3D_Fini(); gfxExit();
+		return 0;
+	}
+	buildTerrain(vbo);
+	int logoCount = addLogo(vbo + logoAt);
+	memcpy(vbo + objAt, objVerts, OBJ_VERTS * sizeof(Vertex));
+	static Actor actor[MAXACTORS];
+	resetLevel(actor);
+	for (int i = 0; i < ACTORS; i++) animate(&actor[i], vbo + charAt + i * CVERTS);
+	GSPGPU_FlushDataCache(vbo, total * sizeof(Vertex));
+	C3D_BufInfo* buf = C3D_GetBufInfo();
+	BufInfo_Init(buf);
+	BufInfo_Add(buf, vbo, sizeof(Vertex), 3, 0x210);
+	C3D_CullFace(GPU_CULL_NONE);
+	C3D_AlphaTest(true, GPU_GREATER, 0x60);
+
+	mkdir("sdmc:/3ds", 0777);
+	mkdir(DIR_, 0777);
+	fileIO(DIR_ "/settings.sav", &cfg, sizeof(cfg), 0);
+	if (cfg.speed < 1 || cfg.speed > 3) cfg.speed = 2;
+
+	Save p = { 0 };
+	float camYaw = 0, pitch = 0.25f, spin = 0;
+	touchPosition lastTouch = {0};
+	int quit = 0, hud = -1, frame = 0;
+
+	while (aptMainLoop() && !quit) {
+		hidScanInput();
+		u32 keys = hidKeysHeld(), down = hidKeysDown();
+		touchPosition touch = {0};
+		if (keys & KEY_TOUCH) hidTouchRead(&touch);
+		Actor* me = &actor[0];
+		int enter = 0;
+
+		if (screen != GAME) {
+			int choice = -1;
+			lastTouch = touch;
+			if (down & KEY_DDOWN) { sel = (sel + 1) % items(); dirty = 1; }
+			if (down & KEY_DUP) { sel = (sel + items() - 1) % items(); dirty = 1; }
+			if (down & KEY_A) choice = sel;
+			if (down & KEY_TOUCH)
+				for (int i = 0; i < items(); i++) {
+					int y = (5 + i * 5) * 8;
+					if (touch.px >= 40 && touch.px < 280 && touch.py >= y && touch.py < y + 24) choice = i;
+				}
+			if ((down & KEY_X) && screen == SLOTS && sel < 3) {
+				char path[64]; slotPath(path, sel); remove(path); dirty = 1;
+			}
+			if (down & KEY_B) {
+				if (screen == PAUSE) enter = 1;
+				else if (screen != MAIN) go(MAIN);
+			} else if (choice >= 0) {
+				sel = choice; dirty = 1;
+				if (screen == MAIN) {
+					if (choice == 0) go(SLOTS);
+					else if (choice == 1) go(SETTINGS);
+					else quit = 1;
+				} else if (screen == SLOTS) {
+					if (choice == 3) go(MAIN);
+					else {
+						char path[64]; slotPath(path, choice);
+						slot = choice;
+						int saved = fileIO(path, &p, sizeof(p), 0) && p.above >= 0 && p.above < LEVELS;
+						loadLevel(saved ? (int)p.above : 0, actor);
+						camYaw = 3.14159f - me->dir;
+						if (saved && p.x > 0 && p.x < SIZE && p.z > 0 && p.z < SIZE) {
+							me->x = p.x; me->z = p.z; camYaw = p.yaw;
+							me->y = floorAt(p.x, p.z);
+						} else {
+							p.x = me->x; p.z = me->z; p.yaw = camYaw; p.above = level;
+							fileIO(path, &p, sizeof(p), 1);
+						}
+						enter = 1;
+					}
+				} else if (screen == SETTINGS) {
+					if (choice == 0) cfg.speed = cfg.speed % 3 + 1;
+					else if (choice == 1) cfg.invert = !cfg.invert;
+					else if (choice == 2) cfg.map = !cfg.map;
+					else go(MAIN);
+					fileIO(DIR_ "/settings.sav", &cfg, sizeof(cfg), 1);
+				} else {
+					if (choice == 0) enter = 1;
+					else if (choice == 1) {
+						char path[64]; slotPath(path, slot);
+						p.x = me->x; p.z = me->z; p.yaw = camYaw; p.above = level;
+						message = fileIO(path, &p, sizeof(p), 1) ? "Position gespeichert!" : "Speichern fehlgeschlagen";
+					} else go(MAIN);
+				}
+			}
+			if (enter) { go(GAME); hud = -1; if (talk >= 0) showLine(); }
+			else if (screen != GAME && dirty) { drawMenu(); dirty = 0; }
+		} else if ((down & (KEY_START | KEY_SELECT)) || ((down & KEY_TOUCH) && touch.py >= 198 && touch.px >= 178)) {
+			go(PAUSE);
+		} else if (talk >= 0) {
+			if (down & (KEY_A | KEY_TOUCH)) {
+				if (++line < L->dlg[talk].count) showLine();
+				else { talked |= 1u << talk; talk = -1; hud = -1; }
+			}
+		} else {
+			circlePosition pad;
+			// Gespraeche: automatisch oder mit A in der Naehe
+			for (int i = 0; i < L->ndlg && talk < 0; i++) {
+				const Dlg* d = &L->dlg[i];
+				if ((talked >> i) & 1 || !d->count) continue;
+				Actor* o = &actor[d->who];
+				float dx = o->x - me->x, dz = o->z - me->z, dist = d->who ? sqrtf(dx * dx + dz * dz) : 0;
+				if ((d->autostart && dist < 7.0f) || (dist < 3.5f && (down & KEY_A))) {
+					talk = i; line = 0; down &= ~KEY_A;
+					setAnim(me, IDLE);
+					if (d->who) { o->dir = atan2f(-dx, -dz); me->dir = atan2f(dx, dz); setAnim(o, IDLE); }
+					showLine();
+				}
+			}
+			if (talk >= 0) goto draw;
+			hidCircleRead(&pad);
+			float turn = 0.018f * cfg.speed, look = (cfg.invert ? -0.012f : 0.012f) * cfg.speed;
+			if (keys & (KEY_L | KEY_DLEFT | KEY_CSTICK_LEFT)) camYaw -= turn;
+			if (keys & (KEY_R | KEY_DRIGHT | KEY_CSTICK_RIGHT)) camYaw += turn;
+			if (keys & (KEY_X | KEY_CSTICK_UP | KEY_DUP)) pitch -= look;
+			if (keys & (KEY_B | KEY_CSTICK_DOWN | KEY_DDOWN)) pitch += look;
+			if (keys & KEY_TOUCH) {
+				if (!(down & KEY_TOUCH)) {
+					camYaw += (touch.px - lastTouch.px) * 0.006f * cfg.speed;
+					pitch += (touch.py - lastTouch.py) * 0.3f * look;
+				}
+				lastTouch = touch;
+			}
+			if (pitch < -0.2f) pitch = -0.2f;
+			if (pitch > 1.0f) pitch = 1.0f;
+
+			float px = abs(pad.dx) > 20 ? pad.dx / 156.0f : 0, py = abs(pad.dy) > 20 ? pad.dy / 156.0f : 0;
+			float mx = sinf(camYaw) * py + cosf(camYaw) * px, mz = -cosf(camYaw) * py + sinf(camYaw) * px;
+			int moving = px != 0 || py != 0, air = me->y > floorAt(me->x, me->z) + 0.05f;
+			float oldX = me->x, oldZ = me->z;
+			int kicking = me->anim == KICK && me->t < animLen[KICK] - 1.05f;
+			if (me->hp > 0) {
+				if (moving) { me->x += mx * 0.22f; me->z += mz * 0.22f; me->dir = atan2f(mx, mz); }
+				if ((down & KEY_A) && !air) { me->vy = 0.32f; me->y += 0.06f; air = 1; setAnim(me, JUMP); play(0); }
+				if ((down & KEY_Y) && !kicking) {
+					me->anim = -1; setAnim(me, KICK); kicking = 1;
+					for (int i = 1; i < ACTORS; i++) {
+						Actor* e = &actor[i];
+						float dx = e->x - me->x, dz = e->z - me->z, d = sqrtf(dx * dx + dz * dz);
+						if (L->hostile && e->hp > 0 && d < 2.8f) {
+							e->hp--; e->cool = 50; play(1);
+							e->x += dx / (d + 0.01f) * 2.0f; e->z += dz / (d + 0.01f) * 2.0f;
+							if (e->hp == 0) setAnim(e, DEAD);
+						}
+					}
+				}
+				if (!kicking) setAnim(me, air ? JUMP : moving ? RUN : IDLE);
+			}
+			int alive = 0;
+			for (int i = 1; i < ACTORS; i++) {
+				Actor* e = &actor[i];
+				if (e->hp <= 0) continue;
+				alive++;
+				float ex0 = e->x, ez0 = e->z;
+				float dx = me->x - e->x, dz = me->z - e->z, d = sqrtf(dx * dx + dz * dz) + 0.01f;
+				if (e->cool > 0) e->cool--;
+				if (L->hostile && d < 25.0f && me->hp > 0) {
+					e->dir = atan2f(dx, dz);
+					if (d > 2.0f) { e->x += dx / d * 0.14f; e->z += dz / d * 0.14f; setAnim(e, RUN); }
+					else {
+						setAnim(e, FIGHT);
+						if (!e->cool && !air) { e->cool = 70; play(2); if (--me->hp == 0) setAnim(me, DEAD); }
+					}
+				} else setAnim(e, IDLE);
+				clampArea(e);
+				collide(e, ex0, ez0);
+			}
+			clampArea(me);
+			collide(me, oldX, oldZ);
+			me->vy -= 0.014f;
+			me->y += me->vy;
+			float floorY = floorAt(me->x, me->z);
+			if (me->y <= floorY || (!air && me->vy < 0)) { me->y = floorY; me->vy = 0; }
+			for (int i = 1; i < ACTORS; i++) actor[i].y = floorAt(actor[i].x, actor[i].z);
+			if (me->hp <= 0 && (down & KEY_A)) loadLevel(level, actor);
+			// Level geschafft: Kampf gewonnen bzw. alle Gespraeche gefuehrt
+			int left = 0;
+			for (int i = 0; i < L->ndlg; i++) if (L->dlg[i].count && !((talked >> i) & 1)) left++;
+			if (me->hp > 0 && (L->hostile ? !alive : !left) && ++finished > 120 && level + 1 < LEVELS) {
+				loadLevel(level + 1, actor);
+				camYaw = 3.14159f - me->dir;
+				p.x = me->x; p.z = me->z; p.yaw = camYaw; p.above = level;
+				char path[64]; slotPath(path, slot);
+				fileIO(path, &p, sizeof(p), 1);
+				hud = -1;
+			}
+
+			if (++frame % 6 == 0 || hud < 0) { hud = 0; drawGame(actor, camYaw, talked, alive); }
+		}
+
+draw:;
+		int playing = screen == GAME || screen == PAUSE;
+		spin += 0.002f;
+		float yaw = playing ? camYaw : -spin, tilt = playing ? pitch : 0.3f;
+		float camX = playing ? me->x - sinf(yaw) * 6.5f : SIZE / 2 + sinf(spin) * 45.0f;
+		float camZ = playing ? me->z + cosf(yaw) * 6.5f : SIZE / 2 + cosf(spin) * 45.0f;
+		float camY = playing ? me->y + 1.8f + tilt * 6.0f : heightAt(camX, camZ) + 18.0f;
+		if (camY < heightAt(camX, camZ) + 0.8f) camY = heightAt(camX, camZ) + 0.8f;
+
+		C3D_Mtx proj, view, m;
+		Mtx_PerspTilt(&proj, C3D_AngleFromDegrees(60.0f), C3D_AspectRatioTop, 0.5f, 400.0f, false);
+		Mtx_Identity(&view);
+		Mtx_RotateX(&view, tilt, true);
+		Mtx_RotateY(&view, yaw, true);
+		Mtx_Translate(&view, -camX, -camY, -camZ, true);
+
+		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+		if (screen != PAUSE) {
+			for (int i = 0; i < ACTORS; i++) animate(&actor[i], vbo + charAt + i * CVERTS);
+			GSPGPU_FlushDataCache(vbo + charAt, ACTORS * CVERTS * sizeof(Vertex));
+		}
+		if (newTerrain) { buildTerrain(vbo); newTerrain = 0; }
+		C3D_RenderTargetClear(target, C3D_CLEAR_ALL, L->sky, 0);
+		C3D_FrameDrawOn(target);
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProj, &proj);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uView, &view);
+		textured(1);
+		C3D_TexBind(0, &tex[L->envtex[0]]);
+		C3D_DrawArrays(GPU_TRIANGLES, 0, terrainCount);
+		for (int i = 0; i < L->nobj; i++) {
+			const float* o = L->objects + i * 6;
+			int k = L->kind[i];
+			float dx = o[0] - camX, dz = o[2] - camZ;
+			if (dx * dx + dz * dz > 130.0f * 130.0f) continue;
+			m = view;
+			Mtx_Translate(&m, o[0], o[1], o[2], true);
+			Mtx_RotateY(&m, o[3] * 0.0174533f, true);
+			Mtx_RotateX(&m, o[4] * 0.0174533f, true);
+			Mtx_Scale(&m, o[5], o[5], o[5]);
+			C3D_TexBind(0, &tex[L->envtex[1 + k]]);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uView, &m);
+			C3D_DrawArrays(GPU_TRIANGLES, objAt + objRange[k * 2], objRange[k * 2 + 1]);
+		}
+		for (int i = 0; i < ACTORS; i++) {
+			m = view;
+			Mtx_Translate(&m, actor[i].x, actor[i].y, actor[i].z, true);
+			Mtx_RotateY(&m, actor[i].dir, true);
+			C3D_TexBind(0, &tex[L->skin[i]]);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uView, &m);
+			C3D_DrawArrays(GPU_TRIANGLES, charAt + i * CVERTS, CVERTS);
+		}
+		if (!playing) {
+			C3D_Mtx flat, none;
+			Mtx_OrthoTilt(&flat, 0.0f, 400.0f, 240.0f, 0.0f, 0.0f, 1.0f, true);
+			Mtx_Identity(&none);
+			textured(0);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProj, &flat);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uView, &none);
+			C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+			C3D_DrawArrays(GPU_TRIANGLES, logoAt, logoCount);
+		}
+		C3D_FrameEnd(0);
+	}
+
+	linearFree(vbo);
+	for (int i = 0; i < TEXTURES; i++) C3D_TexDelete(&tex[i]);
+	for (int i = 0; i < 3; i++) if (clip[i]) linearFree(clip[i]);
+	shaderProgramFree(&program);
+	DVLB_Free(dvlb);
+	C3D_Fini();
+	irrstExit();
+	if (audio) csndExit();
+	gfxExit();
+	return 0;
+}
