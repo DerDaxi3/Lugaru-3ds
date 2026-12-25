@@ -27,9 +27,9 @@ jobs:
             cp main.c vshader.v.pica $D/source/
             python3 prepare.py $v /tmp/lugaru $D/source/map.h
             if [ $v = old ]; then
-              NAME="Lugaru Old 3DS"; ID=0xF1A90; EXT=Legacy; CPU=268MHz; L2=false
+              NAME="Lugaru Old 3DS"; ID=0xF1B90; EXT=Legacy; CPU=268MHz; L2=false
             else
-              NAME="Lugaru New 3DS"; ID=0xF1A91; EXT=124MB; CPU=804MHz; L2=true
+              NAME="Lugaru New 3DS"; ID=0xF1B91; EXT=124MB; CPU=804MHz; L2=true
             fi
             make -C $D APP_TITLE="$NAME" APP_DESCRIPTION="Menue" APP_AUTHOR="DerDaxi3" > log.txt 2>&1 || { grep -i error log.txt | cut -c1-200 | tail -25; exit 1; }
             bannertool makebanner -i banner.png -a banner.wav -o banner.bnr
