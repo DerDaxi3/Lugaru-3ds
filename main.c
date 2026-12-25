@@ -265,10 +265,48 @@ static float floorAt(float x, float z)
 	return best;
 }
 
-// Steile Felswaende und Baumstaemme halten auf
+// In einem Felsen steckende Figur zum naechsten Randpunkt herausschieben,
+// damit man an steilen Kanten nicht haengen bleibt oder hineingleitet
+static void pushOutOfRocks(Actor* a)
+{
+	int cx = (int)(a->x / SIZE * CELLS), cz = (int)(a->z / SIZE * CELLS);
+	if (cx < 0 || cz < 0 || cx >= CELLS || cz >= CELLS) return;
+	int k = cz * CELLS + cx;
+	for (int n = 0; n < cellCount[k]; n++) {
+		const float* t = L->rock + cellTri[k][n] * 9;
+		float ax = t[3] - t[0], az = t[5] - t[2], bx = t[6] - t[0], bz = t[8] - t[2];
+		float px = a->x - t[0], pz = a->z - t[2], d = ax * bz - bx * az;
+		if (fabsf(d) < 0.0001f) continue;
+		float u = (px * bz - bx * pz) / d, v = (ax * pz - px * az) / d;
+		if (u < 0 || v < 0 || u + v > 1) continue;
+		float y = t[1] + u * (t[4] - t[1]) + v * (t[7] - t[1]);
+		if (y <= a->y + 0.5f) continue; // niedrige Kanten sind begehbar
+		const float vx[3] = {t[0], t[3], t[6]}, vz[3] = {t[2], t[5], t[8]};
+		float outX = a->x, outZ = a->z, best = 1e9f;
+		for (int e = 0; e < 3; e++) {
+			float x1 = vx[e], z1 = vz[e], ex = vx[(e + 1) % 3] - x1, ez = vz[(e + 1) % 3] - z1;
+			float len2 = ex * ex + ez * ez;
+			float s = len2 > 0.000001f ? ((a->x - x1) * ex + (a->z - z1) * ez) / len2 : 0.0f;
+			if (s < 0) s = 0;
+			if (s > 1) s = 1;
+			float qx = x1 + ex * s, qz = z1 + ez * s;
+			float dd = (a->x - qx) * (a->x - qx) + (a->z - qz) * (a->z - qz);
+			if (dd < best) { best = dd; outX = qx; outZ = qz; }
+		}
+		if (best < 1e8f) { a->x = outX; a->z = outZ; }
+	}
+}
+
+// Steile Felswaende und Baumstaemme halten auf, an ihnen wird entlanggeglitten
 static void collide(Actor* a, float oldX, float oldZ)
 {
-	if (floorAt(a->x, a->z) > a->y + 0.5f + 0.7f * dt) { a->x = oldX; a->z = oldZ; }
+	float step = 0.5f + 0.7f * dt;
+	if (floorAt(a->x, a->z) > a->y + step) {
+		// blockierte Bewegung in eine noch freie Richtung umlenken
+		if (floorAt(a->x, oldZ) <= a->y + step) a->z = oldZ;
+		else if (floorAt(oldX, a->z) <= a->y + step) a->x = oldX;
+		else { a->x = oldX; a->z = oldZ; }
+	}
 	for (int i = 0; i < L->ntrunks; i++) {
 		const float* t = L->trunks + i * 3;
 		float dx = a->x - t[0], dz = a->z - t[1], d = sqrtf(dx * dx + dz * dz), r = t[2] + 0.4f;
@@ -789,7 +827,7 @@ int main(void)
 			me->vy -= 0.014f * dt;
 			me->y += me->vy * dt;
 			float floorY = floorAt(me->x, me->z);
-			if (me->y <= floorY || (!air && me->vy < 0)) { me->y = floorY; me->vy = 0; }
+			if (floorY - me->y < 1.0f && (me->y <= floorY || (!air && me->vy < 0))) { me->y = floorY; me->vy = 0; } // kein Ruckeln auf hohe Felsen
 			for (int i = 1; i < ACTORS; i++) actor[i].y = floorAt(actor[i].x, actor[i].z);
 			// langsame Erholung ausserhalb des Kampfes
 			if (me->hp > 0 && me->hp < 8 && ++calm > 360 && ++heal > 90) { me->hp++; heal = 0; }
