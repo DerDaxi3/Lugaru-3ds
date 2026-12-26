@@ -299,6 +299,8 @@ static void pushOutOfRocks(Actor* a)
 			float dd = (a->x - qx) * (a->x - qx) + (a->z - qz) * (a->z - qz);
 			if (dd < best) { best = dd; outX = qx; outZ = qz; }
 		}
+		// nicht in steiles Terrain hineinschieben
+		if (heightAt(outX, outZ) > a->y + 0.5f + 0.7f * dt) continue;
 		if (best < 1e8f) { a->x = outX; a->z = outZ; }
 	}
 }
@@ -876,7 +878,13 @@ int main(void)
 			me->vy -= 0.014f * dt;
 			me->y += me->vy * dt;
 			float floorY = floorAt(me->x, me->z, prevY);
-			if ((me->y <= floorY && (floorY - prevY < 1.0f || me->y < heightAt(me->x, me->z))) || (!air && me->vy < 0 && me->y - floorY < 1.0f)) { me->y = floorY; me->vy = 0; } // kein Ruckeln auf hohe Felsen
+			// Das Terrain haelt immer, damit niemand durch den Berg faellt. Felsen
+			// und Bloecke tragen nur, wenn man sie von oben erreicht oder sie im
+			// Schritttempo ueberkletterbar sind (kein Aufpoppen auf hohe Kanten)
+			float terrainY = heightAt(me->x, me->z);
+			float standY = floorY > terrainY && floorY - me->y <= 0.5f ? floorY : terrainY;
+			if (me->y <= standY + 0.05f) { me->y = standY; me->vy = 0; }
+			else if (me->y <= floorY || (!air && me->vy < 0 && me->y - floorY < 1.0f)) { me->y = floorY; me->vy = 0; }
 			for (int i = 1; i < ACTORS; i++) actor[i].y = floorAt(actor[i].x, actor[i].z, actor[i].y);
 			// langsame Erholung ausserhalb des Kampfes
 			if (me->hp > 0 && me->hp < 8 && ++calm > 360 && ++heal > 90) { me->hp++; heal = 0; }
